@@ -1,4 +1,5 @@
 use std::path::{Component, Path, PathBuf};
+use uuid::Uuid;
 
 use crate::error::AppError;
 
@@ -38,27 +39,49 @@ pub fn build_file_path(storage_dir: &Path, relative_path: &str) -> Result<PathBu
 
 pub async fn resolve_stored_download_dir(
     storage_root: &Path,
+    id: Uuid,
     storage_dir: &Path,
 ) -> Result<PathBuf, AppError> {
-    let storage_root = canonicalize_existing_or_normalize_missing_path(storage_root).await?;
-    let storage_dir = canonicalize_existing_or_normalize_missing_path(storage_dir).await?;
-
-    if !storage_dir.starts_with(&storage_root) {
+    let key = id.to_string();
+    let root = canonicalize_path(storage_root).await?;
+    let expected = root.join(&key);
+    // Check the UUID component before canonicalizing the parent; canonicalizing
+    // the entire stored path would hide a symlink at the UUID component.
+    if storage_dir.file_name() != Some(key.as_ref()) {
         return Err(AppError::Storage(
-            "download storage directory escaped storage root".to_string(),
+            "invalid download storage directory".into(),
+        ));
+    }
+    let parent = storage_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // Only accept the configured parent (or its canonical spelling), not a
+    // third directory alias supplied by a stored row.
+    if parent != storage_root && parent != root {
+        return Err(AppError::Storage(
+            "download directory is not an immediate child of storage root".into(),
         ));
     }
 
-    Ok(storage_dir)
+    match tokio::fs::symlink_metadata(&expected).await {
+        Ok(meta) if meta.is_dir() => Ok(expected),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(expected),
+        Ok(_) => Err(AppError::Storage(
+            "download directory is a symlink or not a directory".into(),
+        )),
+        Err(err) => Err(AppError::Storage(err.to_string())),
+    }
 }
 
 pub async fn resolve_stored_file_path(
     storage_root: &Path,
+    id: Uuid,
     storage_dir: &Path,
     relative_path: &str,
 ) -> Result<PathBuf, AppError> {
     let relative_path = resolve_relative_path(relative_path)?;
-    let storage_dir = resolve_stored_download_dir(storage_root, storage_dir).await?;
+    let storage_dir = resolve_stored_download_dir(storage_root, id, storage_dir).await?;
 
     let file_path = canonicalize_path(&storage_dir.join(relative_path)).await?;
     if !file_path.starts_with(&storage_dir) {
@@ -105,64 +128,6 @@ async fn canonicalize_path(path: &Path) -> Result<PathBuf, AppError> {
         .map_err(|error| AppError::Storage(error.to_string()))
 }
 
-async fn canonicalize_existing_or_normalize_missing_path(path: &Path) -> Result<PathBuf, AppError> {
-    let absolute_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| AppError::Storage(error.to_string()))?
-            .join(path)
-    };
-    let mut existing_ancestor = absolute_path.as_path();
-
-    loop {
-        match tokio::fs::canonicalize(existing_ancestor).await {
-            Ok(canonical_ancestor) => {
-                let suffix = absolute_path
-                    .strip_prefix(existing_ancestor)
-                    .map_err(|error| AppError::Storage(error.to_string()))?;
-                return normalize_absolute_path(&canonical_ancestor.join(suffix));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                existing_ancestor = existing_ancestor
-                    .parent()
-                    .ok_or_else(|| AppError::Storage(error.to_string()))?;
-            }
-            Err(error) => return Err(AppError::Storage(error.to_string())),
-        }
-    }
-}
-
-fn normalize_absolute_path(path: &Path) -> Result<PathBuf, AppError> {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| AppError::Storage(error.to_string()))?
-            .join(path)
-    };
-
-    let mut normalized = PathBuf::new();
-
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::Normal(part) => normalized.push(part),
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return Err(AppError::Storage(
-                        "download storage directory escaped storage root".to_string(),
-                    ));
-                }
-            }
-        }
-    }
-
-    Ok(normalized)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,12 +171,13 @@ mod tests {
     #[tokio::test]
     async fn resolves_existing_storage_dirs_under_root() {
         let root = tempdir().unwrap();
-        let storage_dir = root.path().join("download-1");
+        let id = Uuid::now_v7();
+        let storage_dir = root.path().join(id.to_string());
 
         tokio::fs::create_dir_all(&storage_dir).await.unwrap();
 
         assert_eq!(
-            resolve_stored_download_dir(root.path(), &storage_dir)
+            resolve_stored_download_dir(root.path(), id, &storage_dir)
                 .await
                 .unwrap(),
             storage_dir.canonicalize().unwrap()
@@ -221,13 +187,14 @@ mod tests {
     #[tokio::test]
     async fn resolves_missing_storage_dirs_under_root() {
         let root = tempdir().unwrap();
-        let storage_dir = root.path().join("download-1");
+        let id = Uuid::now_v7();
+        let storage_dir = root.path().join(id.to_string());
 
         assert_eq!(
-            resolve_stored_download_dir(root.path(), &storage_dir)
+            resolve_stored_download_dir(root.path(), id, &storage_dir)
                 .await
                 .unwrap(),
-            root.path().canonicalize().unwrap().join("download-1")
+            storage_dir
         );
     }
 
@@ -235,9 +202,27 @@ mod tests {
     async fn rejects_storage_dirs_outside_root() {
         let root = tempdir().unwrap();
         let outside = tempdir().unwrap();
+        let id = Uuid::now_v7();
 
-        assert!(resolve_stored_download_dir(root.path(), outside.path())
-            .await
-            .is_err());
+        assert!(
+            resolve_stored_download_dir(root.path(), id, &outside.path().join(id.to_string()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_root_sibling_and_symlink() {
+        let root = tempdir().unwrap();
+        let id = Uuid::now_v7();
+        let sibling = root.path().join(Uuid::now_v7().to_string());
+        std::fs::create_dir(&sibling).unwrap();
+        let expected = root.path().join(id.to_string());
+        std::os::unix::fs::symlink(&sibling, &expected).unwrap();
+        for path in [root.path(), sibling.as_path(), expected.as_path()] {
+            assert!(resolve_stored_download_dir(root.path(), id, path)
+                .await
+                .is_err());
+        }
     }
 }

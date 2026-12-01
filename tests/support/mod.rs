@@ -29,6 +29,7 @@ struct SchedulerState {
     scheduled: Vec<ScheduledDownload>,
     cancelled: Vec<Uuid>,
     cancellation_pending: bool,
+    schedule_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(Clone, Default)]
@@ -37,6 +38,15 @@ pub struct RecordingScheduler {
 }
 
 impl RecordingScheduler {
+    #[allow(dead_code)]
+    pub fn pause_scheduling(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let gate = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        self.state.lock().unwrap().schedule_gate = Some(gate.clone());
+        gate
+    }
     #[allow(dead_code)]
     pub fn set_cancellation_pending(&self, pending: bool) {
         self.state.lock().unwrap().cancellation_pending = pending;
@@ -55,6 +65,11 @@ impl RecordingScheduler {
 #[async_trait]
 impl DownloadScheduler for RecordingScheduler {
     async fn schedule(&self, job: ScheduledDownload) -> Result<(), AppError> {
+        let gate = self.state.lock().unwrap().schedule_gate.take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         self.state.lock().unwrap().scheduled.push(job);
         Ok(())
     }
@@ -112,7 +127,9 @@ impl TestApp {
                 torrent_socks_proxy_url: None,
                 metadata_timeout_secs: 600,
                 no_progress_timeout_secs: 600,
-                max_torrent_bytes: None,
+                max_torrent_bytes: 10 << 30,
+                max_storage_bytes: 50 << 30,
+                min_free_disk_bytes: 1 << 30,
                 tracker_allowlist: None,
             }),
             repo: repo.clone(),

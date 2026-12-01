@@ -54,6 +54,36 @@ async fn creating_a_download_returns_accepted_and_schedules_the_job() {
 }
 
 #[tokio::test]
+async fn cancelling_create_request_does_not_cancel_dispatch() {
+    use std::time::Duration;
+
+    let app = spawn().await;
+    let service = app.app.clone();
+    let (entered, release) = app.scheduler.pause_scheduling();
+    let request = tokio::spawn(service.oneshot(
+        Request::post("/api/v1/downloads")
+            .header("x-api-key", "test-api-key")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"magnet_uri":"magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#))
+            .unwrap(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.scheduler.scheduled_count().await == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.repo.list_active_downloads().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn get_download_returns_current_status_for_pending_download() {
     let test_app = spawn().await;
     let download_id = test_app.insert_pending_download().await;

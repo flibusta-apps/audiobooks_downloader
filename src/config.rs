@@ -27,7 +27,9 @@ pub struct Config {
     pub torrent_socks_proxy_url: Option<String>,
     pub metadata_timeout_secs: u64,
     pub no_progress_timeout_secs: u64,
-    pub max_torrent_bytes: Option<u64>,
+    pub max_torrent_bytes: u64,
+    pub max_storage_bytes: u64,
+    pub min_free_disk_bytes: u64,
     pub tracker_allowlist: Option<Vec<String>>,
 }
 
@@ -73,16 +75,27 @@ impl Config {
             1,
             MAX_TIMEOUT_SECS,
         )?;
-        let max_torrent_bytes = match env::var("MAX_TORRENT_BYTES").ok() {
-            Some(value) => Some(parse_bounded_env_or_default(
-                Some(value),
-                "MAX_TORRENT_BYTES",
-                1_u64,
-                1,
-                i64::MAX as u64,
-            )?),
-            None => None,
-        };
+        let max_torrent_bytes = parse_bounded_env_or_default(
+            env::var("MAX_TORRENT_BYTES").ok(),
+            "MAX_TORRENT_BYTES",
+            10_u64 << 30,
+            1,
+            i64::MAX as u64,
+        )?;
+        let max_storage_bytes = parse_bounded_env_or_default(
+            env::var("MAX_STORAGE_BYTES").ok(),
+            "MAX_STORAGE_BYTES",
+            50_u64 << 30,
+            1,
+            i64::MAX as u64,
+        )?;
+        let min_free_disk_bytes = parse_bounded_env_or_default(
+            env::var("MIN_FREE_DISK_BYTES").ok(),
+            "MIN_FREE_DISK_BYTES",
+            1_u64 << 30,
+            1,
+            i64::MAX as u64,
+        )?;
         let tracker_allowlist = parse_allowlist(env::var("TRACKER_ALLOWLIST").ok());
         let max_download_tasks = parse_bounded_env_or_default(
             env::var("MAX_DOWNLOAD_TASKS").ok(),
@@ -121,6 +134,8 @@ impl Config {
             metadata_timeout_secs,
             no_progress_timeout_secs,
             max_torrent_bytes,
+            max_storage_bytes,
+            min_free_disk_bytes,
             tracker_allowlist,
         })
     }

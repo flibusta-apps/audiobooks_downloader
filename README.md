@@ -20,7 +20,9 @@ HTTP service that downloads torrents (by magnet URI) with librqbit and serves th
 | `TORRENT_SOCKS_PROXY_URL` | unset | librqbit SOCKS proxy URL, e.g. `socks5://127.0.0.1:1080`; use a filtering proxy and enforce network policy too |
 | `METADATA_TIMEOUT_SECS` | `600` | |
 | `NO_PROGRESS_TIMEOUT_SECS` | `600` | |
-| `MAX_TORRENT_BYTES` | unset | reject larger torrents in metadata-only preflight before payload files/download start |
+| `MAX_TORRENT_BYTES` | `10737418240` (10 GiB) | reject larger torrents in metadata-only preflight before payload files/download start |
+| `MAX_STORAGE_BYTES` | `53687091200` (50 GiB) | shared payload budget for stored downloads and active reservations |
+| `MIN_FREE_DISK_BYTES` | `1073741824` (1 GiB) | free space to leave on the payload filesystem for SQLite and other writes |
 | `TRACKER_ALLOWLIST` | unset | comma-separated tracker hosts; all others dropped |
 
 ## Magnet handling

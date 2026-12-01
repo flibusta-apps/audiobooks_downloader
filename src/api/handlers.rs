@@ -24,7 +24,7 @@ use crate::{
     domain::DownloadStatus,
     error::AppError,
     magnet::sanitize_magnet,
-    scheduler::ScheduledDownload,
+    scheduler::{job_lock, start_pending_download},
     state::AppState,
     storage::{delete_dir_if_exists, resolve_stored_download_dir, resolve_stored_file_path},
 };
@@ -53,31 +53,36 @@ pub async fn create_download(
     let now = Utc::now();
     let storage_dir = state.config.storage_root.join(id.to_string());
 
-    let existing = match state
+    // Detach before committing the row, not after awaiting the commit:
+    // cancellation during the SQL driver's commit would otherwise race hand-off.
+    tokio::spawn(dispatch_download(
+        state,
+        NewDownload {
+            id,
+            magnet_uri: magnet.uri,
+            status: DownloadStatus::PendingMetadata.as_db().to_string(),
+            storage_dir: storage_dir.to_string_lossy().into_owned(),
+            info_hash: Some(magnet.info_hash),
+            created_at: now,
+            updated_at: now,
+        },
+    ))
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+async fn dispatch_download(
+    state: AppState,
+    new: NewDownload,
+) -> Result<(StatusCode, Json<CreateDownloadResponse>), AppError> {
+    let id = new.id;
+    let now = new.created_at;
+    let existing = state
         .repo
-        .insert_download_dedup(
-            NewDownload {
-                id,
-                magnet_uri: magnet.uri.clone(),
-                status: DownloadStatus::PendingMetadata.as_db().to_string(),
-                storage_dir: storage_dir.to_string_lossy().into_owned(),
-                info_hash: Some(magnet.info_hash.clone()),
-                created_at: now,
-                updated_at: now,
-            },
-            state.config.max_download_tasks,
-        )
-        .await
-    {
-        Ok(existing) => existing,
-        Err(error) => {
-            let _ = tokio::fs::remove_dir_all(&storage_dir).await;
-            return Err(error);
-        }
-    };
+        .insert_download_dedup(new, state.config.max_download_tasks)
+        .await?;
 
     if let InsertDownloadResult::Existing(existing) = existing {
-        let _ = tokio::fs::remove_dir_all(&storage_dir).await;
         let status = effective_download_status(&existing)?;
         return Ok((
             StatusCode::OK,
@@ -89,25 +94,14 @@ pub async fn create_download(
         ));
     }
 
-    if let Err(error) = tokio::fs::create_dir_all(&storage_dir).await {
-        let _ = state.repo.delete_download(id).await;
-        return Err(AppError::Storage(error.to_string()));
-    }
-
-    if let Err(error) = state
-        .scheduler
-        .schedule(ScheduledDownload {
-            id,
-            magnet_uri: magnet.uri,
-            storage_dir: storage_dir.clone(),
-            allow_http_trackers: state.config.allow_http_trackers,
-        })
-        .await
-    {
-        let _ = state.repo.delete_download(id).await;
-        let _ = tokio::fs::remove_dir_all(&storage_dir).await;
-        return Err(error);
-    }
+    start_pending_download(
+        &state.repo,
+        state.scheduler.as_ref(),
+        &state.config.storage_root,
+        state.config.allow_http_trackers,
+        id,
+    )
+    .await?;
 
     Ok((
         StatusCode::ACCEPTED,
@@ -155,6 +149,7 @@ pub async fn delete_download(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
+    let _guard = job_lock(id).lock().await;
     let row = state
         .repo
         .get_download(id)
@@ -163,6 +158,7 @@ pub async fn delete_download(
 
     let storage_dir = resolve_stored_download_dir(
         &state.config.storage_root,
+        row.id,
         std::path::Path::new(&row.storage_dir),
     )
     .await?;
@@ -247,6 +243,7 @@ pub async fn download_file(
     let (download, file) = load_ready_file(&state, id, file_index).await?;
     let path = resolve_stored_file_path(
         &state.config.storage_root,
+        download.id,
         std::path::Path::new(&download.storage_dir),
         &file.relative_path,
     )
@@ -283,6 +280,7 @@ pub async fn stream_file(
     let (download, file) = load_ready_file(&state, id, file_index).await?;
     let path = resolve_stored_file_path(
         &state.config.storage_root,
+        download.id,
         std::path::Path::new(&download.storage_dir),
         &file.relative_path,
     )
