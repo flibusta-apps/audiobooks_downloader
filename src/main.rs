@@ -6,7 +6,7 @@ use audiobooks_downloader::{
     db::{connect, migrate, DownloadRepo},
     maintenance::{
         cleanup_stale_expired_downloads, cleanup_stale_failed_downloads, expire_due_downloads,
-        run_startup_recovery,
+        restart_pending_downloads, run_startup_recovery,
     },
     scheduler::DownloadScheduler,
     state::AppState,
@@ -43,6 +43,15 @@ async fn main() -> anyhow::Result<()> {
 
     let repo = DownloadRepo::new(pool);
     run_startup_recovery(&repo, &config.storage_root).await?;
+    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
+    let scheduler = Arc::new(LibrqbitScheduler::new(repo.clone(), &config).await?);
+    restart_pending_downloads(
+        &repo,
+        scheduler.as_ref(),
+        &config.storage_root,
+        config.allow_http_trackers,
+    )
+    .await?;
 
     let cleaner_repo = repo.clone();
     let cleaner_storage_root = config.storage_root.clone();
@@ -77,14 +86,12 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let scheduler = Arc::new(LibrqbitScheduler::new(repo.clone(), &config).await?);
     let state = AppState {
         config: Arc::clone(&config),
         repo,
         scheduler: scheduler.clone(),
     };
 
-    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     info!(addr = %listener.local_addr()?, "listening");
     axum::serve(listener, build_app(state).into_make_service())
         .with_graceful_shutdown(shutdown_signal())

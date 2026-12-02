@@ -9,4 +9,5 @@ pub mod maintenance;
 pub mod scheduler;
 pub mod state;
 pub mod storage;
+mod storage_budget;
 pub mod torrent;

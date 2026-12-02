@@ -2,7 +2,7 @@ mod support;
 
 use audiobooks_downloader::{
     domain::DownloadStatus,
-    maintenance::{expire_due_downloads, run_startup_recovery},
+    maintenance::{expire_due_downloads, restart_pending_downloads, run_startup_recovery},
 };
 use chrono::{Duration, Utc};
 use sqlx::query;
@@ -68,6 +68,26 @@ async fn startup_recovery_marks_active_jobs_interrupted() {
         Some("service restarted before download completed")
     );
     assert!(!tokio::fs::try_exists(&storage_dir).await.unwrap());
+}
+
+#[tokio::test]
+async fn startup_redispatches_pending_download_with_missing_directory() {
+    let app = support::spawn().await;
+    let id = app.insert_pending_download().await;
+    let path = app.storage_root.join(id.to_string());
+    tokio::fs::remove_dir(&path).await.unwrap();
+    run_startup_recovery(&app.repo, &app.storage_root)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.repo.get_download(id).await.unwrap().unwrap().status,
+        DownloadStatus::PendingMetadata.as_db()
+    );
+    restart_pending_downloads(&app.repo, app.scheduler.as_ref(), &app.storage_root, false)
+        .await
+        .unwrap();
+    assert!(path.is_dir());
+    assert_eq!(app.scheduler.scheduled_count().await, 1);
 }
 
 #[tokio::test]

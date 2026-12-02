@@ -5,7 +5,9 @@ use tracing::warn;
 
 use crate::{
     db::DownloadRepo,
+    domain::DownloadStatus,
     error::AppError,
+    scheduler::{start_pending_download, DownloadScheduler},
     storage::{delete_dir_if_exists, resolve_stored_download_dir},
 };
 
@@ -16,10 +18,14 @@ pub async fn run_startup_recovery(
     storage_root: &Path,
 ) -> Result<(), AppError> {
     for row in repo.list_active_downloads().await? {
+        if row.status == DownloadStatus::PendingMetadata.as_db() {
+            continue;
+        }
         repo.mark_interrupted(row.id, RESTART_MESSAGE).await?;
 
         let storage_dir = match resolve_stored_download_dir(
             storage_root,
+            row.id,
             Path::new(&row.storage_dir),
         )
         .await
@@ -40,6 +46,7 @@ pub async fn run_startup_recovery(
     for row in repo.list_completed_downloads().await? {
         let storage_dir = match resolve_stored_download_dir(
             storage_root,
+            row.id,
             Path::new(&row.storage_dir),
         )
         .await
@@ -63,6 +70,25 @@ pub async fn run_startup_recovery(
     Ok(())
 }
 
+pub async fn restart_pending_downloads(
+    repo: &DownloadRepo,
+    scheduler: &dyn DownloadScheduler,
+    storage_root: &Path,
+    allow_http_trackers: bool,
+) -> Result<(), AppError> {
+    for row in repo.list_active_downloads().await? {
+        if row.status == DownloadStatus::PendingMetadata.as_db() {
+            if let Err(error) =
+                start_pending_download(repo, scheduler, storage_root, allow_http_trackers, row.id)
+                    .await
+            {
+                warn!(download_id = %row.id, %error, "startup recovery could not dispatch pending download");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn expire_due_downloads(
     repo: &DownloadRepo,
     storage_root: &Path,
@@ -72,6 +98,7 @@ pub async fn expire_due_downloads(
     for row in repo.list_expired_candidates(Utc::now()).await? {
         let storage_dir = match resolve_stored_download_dir(
             storage_root,
+            row.id,
             Path::new(&row.storage_dir),
         )
         .await
@@ -153,7 +180,7 @@ async fn cleanup_rows(
     removed: &mut usize,
 ) -> Result<(), AppError> {
     for row in rows {
-        match resolve_stored_download_dir(storage_root, Path::new(&row.storage_dir)).await {
+        match resolve_stored_download_dir(storage_root, row.id, Path::new(&row.storage_dir)).await {
             Ok(storage_dir) => {
                 if let Err(error) = delete_dir_if_exists(&storage_dir).await {
                     warn!(download_id = %row.id, error = %error, "failed download cleanup could not delete dir; will retry");

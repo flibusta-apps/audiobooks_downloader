@@ -26,6 +26,7 @@ use crate::{
     domain::compute_expires_at,
     error::AppError,
     scheduler::{DownloadScheduler, ScheduledDownload},
+    storage_budget::{ReserveError, StorageBudget},
 };
 
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
@@ -57,7 +58,7 @@ pub struct SchedulerSettings {
     pub max_concurrent: usize,
     pub metadata_timeout: Duration,
     pub no_progress_timeout: Duration,
-    pub max_torrent_bytes: Option<u64>,
+    pub max_torrent_bytes: u64,
     pub max_torrent_files: usize,
 }
 
@@ -117,6 +118,7 @@ struct Inner {
     repo: DownloadRepo,
     session: Arc<Session>,
     settings: SchedulerSettings,
+    storage_budget: Arc<StorageBudget>,
     semaphore: Arc<Semaphore>,
     active: Mutex<HashMap<Uuid, Arc<ActiveDownload>>>,
     shutdown: CancellationToken,
@@ -163,6 +165,11 @@ impl LibrqbitScheduler {
                 session,
                 semaphore: Arc::new(Semaphore::new(settings.max_concurrent)),
                 settings,
+                storage_budget: Arc::new(StorageBudget::new(
+                    config.storage_root.clone(),
+                    config.max_storage_bytes,
+                    config.min_free_disk_bytes,
+                )),
                 active: Mutex::new(HashMap::new()),
                 shutdown: CancellationToken::new(),
             }),
@@ -303,15 +310,33 @@ impl Inner {
                 return Outcome::Failed("torrent exceeds maximum file count");
             }
         }
-        if total > i64::MAX as u64
-            || self
-                .settings
-                .max_torrent_bytes
-                .is_some_and(|max| total > max)
-        {
+        if total > i64::MAX as u64 || total > self.settings.max_torrent_bytes {
             return Outcome::Failed("torrent exceeds maximum allowed size");
         }
 
+        let budget = self.storage_budget.clone();
+        let id = job.id;
+        // Join admission even on cancellation so the caller can release its
+        // reservation after the torrent has actually been removed.
+        match tokio::task::spawn_blocking(move || budget.reserve(id, total, count)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(ReserveError::Budget)) => {
+                return Outcome::Failed("torrent exceeds remaining storage budget")
+            }
+            Ok(Err(ReserveError::FreeSpace)) => {
+                return Outcome::Failed("insufficient free space after database reserve")
+            }
+            Ok(Err(ReserveError::Inspect(err))) => {
+                warn!(download_id = %job.id, %err, "could not inspect torrent storage");
+                return Outcome::Failed("could not verify torrent storage budget");
+            }
+            Err(err) => {
+                warn!(download_id = %job.id, %err, "storage inspection task failed");
+                return Outcome::Failed("could not verify torrent storage budget");
+            }
+        }
+
+        let checked_hash = metadata.info_hash;
         let add = self.session.add_torrent(
             AddTorrent::from_bytes(metadata.torrent_bytes),
             Some(AddTorrentOptions {
@@ -321,7 +346,15 @@ impl Inner {
                 ..Default::default()
             }),
         );
-        let response = match self.guarded(cancel, Some(deadline), add).await {
+        let step = self.guarded(cancel, Some(deadline), add).await;
+        // An add can register the torrent before reporting an error. Keep its
+        // reservation and clean it up even if we did not get an Added result.
+        if let Some(handle) = self.session.get(TorrentIdOrHash::Hash(checked_hash)) {
+            if handle.output_folder() == job.storage_dir {
+                *torrent_id.lock().unwrap_or_else(|err| err.into_inner()) = Some(handle.id());
+            }
+        }
+        let response = match step {
             Step::Done(Ok(response)) => response,
             Step::Done(Err(err)) => {
                 error!(download_id = %job.id, error = %err, "add_torrent failed");
@@ -365,11 +398,9 @@ impl Inner {
             }
         };
 
-        if let Some(max) = self.settings.max_torrent_bytes {
-            if total_u64 > max {
-                warn!(download_id = %job.id, total_u64, max, "torrent exceeds size limit");
-                return Outcome::Failed("torrent exceeds maximum allowed size");
-            }
+        if total_u64 != total {
+            warn!(download_id = %job.id, total_u64, total, "torrent size differs from checked metadata");
+            return Outcome::Failed("torrent size differs from checked metadata");
         }
 
         if let Err(err) = self
@@ -485,19 +516,21 @@ impl Inner {
             Outcome::Shutdown => None,
         };
 
+        let mut may_write = torrent_id.is_some();
         if let (Some(delete_files), Some(id)) = (delete_files, torrent_id) {
-            while let Err(err) = self
-                .session
-                .delete(TorrentIdOrHash::Id(id), delete_files)
-                .await
-            {
+            let key = TorrentIdOrHash::Id(id);
+            while let Err(err) = self.session.delete(key, delete_files).await {
                 warn!(download_id = %job.id, error = %err, "failed to remove torrent from session");
-                if !matches!(outcome, Outcome::Cancelled) {
+                if !matches!(outcome, Outcome::Cancelled) || self.session.get(key).is_none() {
                     break;
                 }
                 // Do not confirm cancellation while the torrent may still write.
                 tokio::time::sleep(PROGRESS_TICK).await;
             }
+            may_write = self.session.get(key).is_some();
+        }
+        if !may_write {
+            self.storage_budget.release(job.id);
         }
 
         let mut active = self.active.lock().expect("active lock poisoned");
@@ -520,6 +553,9 @@ impl DownloadScheduler for LibrqbitScheduler {
         // The task removes itself from `active` under this same lock, so it
         // cannot finish before it has been registered.
         let mut active = self.inner.active.lock().expect("active lock poisoned");
+        if active.contains_key(&id) {
+            return Ok(());
+        }
         let task = tokio::spawn(Arc::clone(&self.inner).run(job, token.clone()));
         active.insert(
             id,
